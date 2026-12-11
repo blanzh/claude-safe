@@ -1,0 +1,159 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+PF=/sbin/pfctl
+anchor=com.apple/000-claude-safe-team
+state=/private/var/run/claude-safe-team
+expected=@EXIT_IPV4@
+endpoint=@VPN_IPV4@
+port=@VPN_PORT@
+proto=@VPN_PROTOCOL@
+say() { printf '%s\n' "$*" >&2; }
+die() { say "$*"; exit 1; }
+[[ "$port" =~ ^[0-9]+$ && ( "$proto" == udp || "$proto" == tcp ) ]] || die 'Run configure.sh to generate the helper first.'
+[[ $EUID == 0 ]] || die 'Run the helper with sudo.'
+exec 9>>"$state.mutex"
+/usr/bin/lockf -t 35 9 || die 'The helper is busy. Try the command again.'
+shopt -s nullglob
+valid_id() { [[ "$1" =~ ^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$ ]]; }
+clear_lock() {
+  "$PF" -a "$anchor" -F rules >/dev/null || return 1
+  if [[ -s "$state/token" ]]; then
+    "$PF" -X "$(/bin/cat "$state/token")" >/dev/null 2>&1 || :
+  fi
+  /bin/rm -f "$state/token" "$state/id" "$state/rules" "$state/iface" "$state/installed" "$state"/session.*
+  /bin/rmdir "$state"
+}
+public_ip() {
+  /usr/bin/curl -q -4fsS --noproxy '*' --max-time 7 https://1.1.1.1/cdn-cgi/trace | /usr/bin/awk -F= '$1=="ip" {print $2; exit}'
+}
+verify_ip() {
+  ip="$(public_ip)" || die 'Could not verify the public IP after enabling protection.'
+  [[ "$ip" == "$expected" ]] || die "Unexpected public IP: $ip."
+  dns_ip="$(/usr/bin/curl -q -4fsS --noproxy '*' --max-time 8 https://api.ipify.org)" ||
+    die 'The VPN exit IP was verified, but the HTTPS request using a hostname failed. Direct DNS is blocked. Claude was not started.'
+  [[ "$dns_ip" == "$expected" ]] || die "Public IP checks returned different results. The second check returned $dns_ip."
+}
+verify_installed_rules() {
+  local attempt info observed last='Could not read the active PF rules.'
+  for attempt in 1 2 3; do
+    if observed=$("$PF" -a "$anchor" -sr 2>/dev/null); then
+      if ! /usr/bin/grep -q '^block drop out quick all' <<<"$observed"; then
+        last='Could not find an active PF block rule.'
+      elif info=$("$PF" -s info 2>/dev/null) && /usr/bin/grep -q '^Status: Enabled' <<<"$info"; then
+        installed=$observed
+        return 0
+      else
+        last='Could not confirm that PF is enabled.'
+      fi
+    else
+      last="Could not read the active PF rules (exit code $?)."
+    fi
+    if (( attempt < 3 )); then /bin/sleep 1; fi
+  done
+  die "$last Claude was not started."
+}
+case "${1:-}" in
+ start)
+   id="${2:-}"
+   valid_id "$id" || die 'Invalid session ID.'
+   owner="${3:-}"
+   [[ "$owner" =~ ^[1-9][0-9]{0,8}$ ]] && /bin/kill -0 "$owner" 2>/dev/null ||
+     die 'Shell process not found. Run source ~/.zshrc in this tab.'
+   lease="$state/session.$id"
+   iface=$(/sbin/route -n get 1.1.1.1 2>/dev/null | /usr/bin/awk '$1=="interface:" {print $2}') || iface=
+   [[ "$iface" =~ ^utun[0-9]+$ ]] || die 'VPN is not connected or the IPv4 default path does not use a utun interface.'
+   rules=$("$PF" -sr 2>/dev/null) || die 'Could not read the main PF ruleset.'
+   /usr/bin/grep -F 'anchor "com.apple/*"' <<<"$rules" >/dev/null ||
+     die 'The default PF anchor was not found. Protection was not enabled.'
+   if [[ -d "$state" ]]; then
+     [[ -s "$state/iface" && -s "$state/installed" && -s "$state/token" && ! -e "$state/id" ]] ||
+       die 'Found stale or incomplete protection state. Close all Claude sessions before resetting protection.'
+     [[ "$iface" == "$(/bin/cat "$state/iface")" ]] ||
+       die 'The VPN reconnected. Close the protected sessions, then start Claude again.'
+     info=$("$PF" -s info 2>/dev/null)
+     /usr/bin/grep -q '^Status: Enabled' <<<"$info" || die 'PF is disabled.'
+     installed=$("$PF" -a "$anchor" -sr 2>/dev/null)
+     [[ "$installed" == "$(/bin/cat "$state/installed")" ]] || die 'The active PF rules have changed.'
+     [[ ! -e "$lease" ]] || die 'This session is already registered.'
+     verify_ip
+     printf '%s\n' "$owner" > "$lease"
+     say 'This session is now using the shared protection.'
+     exit 0
+   fi
+   /bin/mkdir "$state"
+   armed=0
+   trap 'if [[ $armed == 0 ]]; then clear_lock || say "Could not remove the PF rule. Run the helper with the reset command."; fi' EXIT
+   trap 'exit 130' INT TERM HUP
+   printf '%s\n' "$iface" > "$state/iface"
+   cat > "$state/rules" <<EOF
+pass quick on lo0 all no state
+block drop out quick inet6 all
+pass out quick on $iface inet all keep state (if-bound)
+pass out quick inet proto $proto from any to $endpoint port $port keep state (if-bound)
+pass out quick inet proto udp from any port 68 to any port 67 no state
+block drop out quick all
+EOF
+   "$PF" -n -a "$anchor" -f "$state/rules" >/dev/null 2>&1 || die 'PF rejected the rules.'
+   reply=$("$PF" -E 2>&1)
+   token=$(/usr/bin/awk '/Token/ {print $NF; exit}' <<< "$reply")
+   [[ "$token" =~ ^[0-9]+$ ]] || die 'Could not obtain a PF token.'
+   printf '%s\n' "$token" > "$state/token"
+   "$PF" -a "$anchor" -f "$state/rules" >/dev/null || die 'Could not load the PF rules.'
+   "$PF" -F states >/dev/null || die 'Could not flush existing PF states. Claude was not started.'
+   say 'Checking the active PF rules...'
+   verify_installed_rules
+   printf '%s\n' "$installed" > "$state/installed"
+   say 'Checking the VPN exit IP with protection enabled...'
+   verify_ip
+   printf '%s\n' "$owner" > "$lease"
+   armed=1
+   say "Protection enabled. Public IP: $ip"
+   ;;
+ stop)
+   id="${2:-}"
+   valid_id "$id" || die 'Invalid session ID.'
+   [[ -d "$state" ]] || die 'No active protection was found.'
+   leases=("$state"/session.*)
+   if [[ -f "$state/id" && "$id" == "$(/bin/cat "$state/id")" && ${#leases[@]} == 0 ]]; then
+     clear_lock
+     say 'Protection removed.'
+     exit 0
+   fi
+   lease="$state/session.$id"
+   [[ -f "$lease" ]] || die 'This session is not registered for protection.'
+   /bin/rm -f "$lease"
+   # Leases of closed tabs (dead shell PID) must not keep the rule forever.
+   live=0 stale=0
+   for other in "$state"/session.*; do
+     owner=$(/bin/cat "$other")
+     if [[ "$owner" =~ ^[1-9][0-9]{0,8}$ ]] && /bin/kill -0 "$owner" 2>/dev/null; then live=1; else stale=1; fi
+   done
+   if (( live )); then
+     say 'Protection remains active for the other sessions.'
+   elif (( stale )) && /usr/bin/pgrep -x claude >/dev/null; then
+     die 'A closed tab may have left Claude running. Protection remains active. Close it, then run the helper with the reset command.'
+   else
+     clear_lock
+     say 'The last protected session ended. Protection removed.'
+   fi
+   ;;
+ reset)
+   [[ -d "$state" ]] || exit 0
+   for lease in "$state"/session.*; do
+     owner=$(/bin/cat "$lease")
+     if [[ "$owner" =~ ^[1-9][0-9]{0,8}$ ]] && /bin/kill -0 "$owner" 2>/dev/null; then
+       die "The terminal tab (PID $owner) is still open. Exit Claude and close the tab before resetting protection."
+     fi
+   done
+   if /usr/bin/pgrep -x claude >/dev/null; then
+     die 'Claude is still running. Protection remains active.'
+   fi
+   clear_lock
+   say 'Protection removed.'
+   ;;
+ *)
+   die 'Actions: start ID | stop ID | reset.'
+   ;;
+esac

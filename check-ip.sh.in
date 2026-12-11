@@ -1,0 +1,32 @@
+#!/bin/bash
+set -o pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+ALLOWED_IP="@EXIT_IPV4@"
+
+block() {
+    printf 'Claude Code blocked: %s\n' "$1" >&2
+    exit 2
+}
+
+route_interface() {
+    local route
+    route=$(/sbin/route -n get -inet "$1" 2>/dev/null) || return 1
+    /usr/bin/awk '$1 == "interface:" { print $2; found=1; exit } END { if (!found) exit 1 }' <<< "$route"
+}
+
+check_routes() {
+    local api_iface probe_iface
+    api_iface=$(route_interface api.anthropic.com) || block "API route unavailable"
+    probe_iface=$(route_interface api.ipify.org) || block "IP check route unavailable"
+    [[ "$api_iface" =~ ^utun[0-9]+$ && "$api_iface" == "$probe_iface" ]] \
+        || block "API and IP check must use the same VPN interface"
+    printf '%s\n' "$api_iface"
+}
+
+before=$(check_routes) || exit 2
+current_ip=$(/usr/bin/curl -q -4fsS --noproxy '*' \
+    --connect-timeout 3 --max-time 5 https://api.ipify.org) || block "IP check failed"
+[[ "$current_ip" == "$ALLOWED_IP" ]] || block "Unexpected public IP"
+after=$(check_routes) || exit 2
+[[ "$before" == "$after" ]] || block "VPN interface changed during IP check"
+exit 0

@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash \"$HOME/.claude/hooks/claude-safe-check-ip.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}

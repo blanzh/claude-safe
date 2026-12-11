@@ -1,0 +1,11 @@
+.DS_Store
+.idea/
+build/
+build.*/
+.env
+.env.*
+*.pem
+*.key
+*.ovpn
+*.mobileconfig
+*.local
